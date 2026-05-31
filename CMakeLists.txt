@@ -116,3 +116,20 @@ target_link_libraries(full_suite PRIVATE ${NRPC_LINK_LIBS})
 target_compile_options(full_suite PRIVATE
     $<$<CONFIG:Release>:-O3>
     $<$<BOOL:${ROBUSTNRPC_NATIVE_ARCH}>:-march=native>)
+
+# -------------------------------------------------------------------------
+# Tests (CTest)
+# -------------------------------------------------------------------------
+enable_testing()
+
+add_executable(test_robustnrpc tests/test_robustnrpc.cpp)
+target_link_libraries(test_robustnrpc PRIVATE ${NRPC_LINK_LIBS})
+# Tests use C++17 structured bindings for readability; library remains C++14.
+set_target_properties(test_robustnrpc PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF)
+target_include_directories(test_robustnrpc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+add_test(NAME robustnrpc_unit COMMAND test_robustnrpc)
+set_tests_properties(robustnrpc_unit PROPERTIES TIMEOUT 120)

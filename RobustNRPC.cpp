@@ -10,11 +10,103 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <numeric>
+#include <queue>
 #include <stdexcept>
+#include <thread>
 #include <vector>
+
+// ===== File-scope constants =====
+// NRPC_NONCE_BYTES is the PUBLIC per-payload nonce input to the
+// BLAKE2b session-key KDF (paper §3.2). The INTERNAL ChaCha20 nonce
+// is 8 bytes and is constructed per-stream from (label, share_idx,
+// block_idx) — see PolarWorker::make_chacha_nonce.
+namespace {
+constexpr size_t NRPC_NONCE_BYTES            = 16;
+constexpr size_t NRPC_SESSION_KEY_BYTES      = 32;
+constexpr size_t NRPC_HEADER_BYTES           = 16;
+constexpr size_t NRPC_HEADER_USED_BYTES      = 11;
+constexpr size_t NRPC_HEADER_PROTECTED_BYTES = NRPC_HEADER_BYTES * 3;
+constexpr int    NRPC_INTERNAL_CRC_BITS      = 32;
+}
+
+// ======================================================================================
+// 0b. HELPER: NRPCThreadPool — fixed-size pool with per-task futures.
+//
+// Replaces per-call std::async fan-out in encode/decode. submit() returns
+// a std::future<void> whose get() rethrows any exception raised by the
+// task. The pool is constructed with min(n_shares, hardware_concurrency)
+// threads and destroyed in RobustNRPC's dtor.
+// ======================================================================================
+class NRPCThreadPool {
+public:
+    // n_threads == 0 is treated as 1 (defensive fallback — a zero-thread
+    // pool would deadlock on the first submit). Callers should not pass 0.
+    explicit NRPCThreadPool(size_t n_threads)
+    {
+        if (n_threads == 0) n_threads = 1;
+        workers_.reserve(n_threads);
+        for (size_t i = 0; i < n_threads; ++i) {
+            workers_.emplace_back([this]() { run_loop(); });
+        }
+    }
+
+    ~NRPCThreadPool()
+    {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) if (t.joinable()) t.join();
+    }
+
+    NRPCThreadPool(const NRPCThreadPool&)            = delete;
+    NRPCThreadPool& operator=(const NRPCThreadPool&) = delete;
+
+    std::future<void> submit(std::function<void()> task)
+    {
+        auto pkg = std::make_shared<std::packaged_task<void()>>(
+            std::move(task));
+        std::future<void> fut = pkg->get_future();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_)
+                throw std::runtime_error("NRPCThreadPool: submit after stop");
+            queue_.emplace([pkg]() { (*pkg)(); });
+        }
+        cv_.notify_one();
+        return fut;
+    }
+
+private:
+    void run_loop()
+    {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this]() { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) return;
+                job = std::move(queue_.front());
+                queue_.pop();
+            }
+            job();
+        }
+    }
+
+    std::vector<std::thread>          workers_;
+    std::queue<std::function<void()>> queue_;
+    std::mutex                        mu_;
+    std::condition_variable           cv_;
+    bool                              stop_ = false;
+};
 
 // ======================================================================================
 // 1. HELPER: GF256 (Galois Field Arithmetic)
@@ -165,9 +257,8 @@ public:
     {
         using namespace aff3ct;
 
-        // Enforce list_size is power of 2
         if ((list_size & (list_size - 1)) != 0)
-            list_size = 1;
+            throw std::invalid_argument("PolarWorker: list_size must be a power of 2");
 
         const int crc_bits = 32;
         K_info             = K_phy - crc_bits;
@@ -273,12 +364,9 @@ public:
     static void prepare_chacha_key(const std::vector<uint8_t>& key,
                                    unsigned char out[crypto_stream_chacha20_KEYBYTES])
     {
-        if (key.empty())
-            throw std::runtime_error("PolarWorker: session key is empty");
-        std::memset(out, 0, crypto_stream_chacha20_KEYBYTES);
-        std::memcpy(out, key.data(),
-                    std::min(key.size(),
-                             (size_t)crypto_stream_chacha20_KEYBYTES));
+        if (key.size() != NRPC_SESSION_KEY_BYTES)
+            throw std::invalid_argument("PolarWorker: session key must be 32 bytes");
+        std::memcpy(out, key.data(), NRPC_SESSION_KEY_BYTES);
     }
 
     // Fills `noise` with N bits (one per polar position) drawn from the
@@ -514,7 +602,8 @@ public:
 RobustNRPC::RobustNRPC(int n, int t1_in, int k_recon_in,
                        int polar_n_, int polar_k_,
                        int list_size_,
-                       const std::vector<uint8_t>& master_key)
+                       const std::vector<uint8_t>& master_key,
+                       double eb_n0_db)
     : n_shares(n)
     , k_recon(k_recon_in)
     , t1(t1_in)
@@ -522,15 +611,21 @@ RobustNRPC::RobustNRPC(int n, int t1_in, int k_recon_in,
     , polar_k(polar_k_)
     , list_size(list_size_)
     , master_key_(master_key)
+    , eb_n0_db_(eb_n0_db)
 {
     // Ramp soundness (paper §4): k_recon must exceed t1 by at least 1 for
     // privacy + reconstruction to coexist, and ≥ 2t1 is required for the
     // standard "k random + (k - t_1) info" ramp construction.
     if (k_recon < 2 * t1)
-        throw std::runtime_error(
+        throw std::invalid_argument(
             "RobustNRPC: k_recon must be >= 2 * t1 (ramp soundness)");
     if (n < 1)
-        throw std::runtime_error("RobustNRPC: n must be >= 1");
+        throw std::invalid_argument("RobustNRPC: n must be >= 1");
+    if (k_recon < 1)
+        throw std::invalid_argument("RobustNRPC: k_recon must be >= 1");
+    if (k_recon > n)
+        throw std::invalid_argument(
+            "RobustNRPC: k_recon must be <= n (reconstruction would need more shares than exist)");
     // Cauchy generator over GF(2^8): we use x_i = i and y_j = n + j as the
     // distinct evaluation points. Both sequences must be < 256 to lie in
     // GF(2^8); otherwise the (uint8_t) cast wraps mod 256 and the matrix
@@ -538,6 +633,19 @@ RobustNRPC::RobustNRPC(int n, int t1_in, int k_recon_in,
     if (n + k_recon > 256)
         throw std::runtime_error(
             "RobustNRPC: n + k_recon must be <= 256 (Cauchy/GF(2^8) bound)");
+
+    if (polar_n <= 0 || (polar_n & (polar_n - 1)) != 0)
+        throw std::invalid_argument("RobustNRPC: polar_n must be a positive power of two");
+    if (!(NRPC_INTERNAL_CRC_BITS < polar_k && polar_k < polar_n))
+        throw std::invalid_argument("RobustNRPC: NRPC_INTERNAL_CRC_BITS < polar_k < polar_n violated");
+    if (t1 < 0)
+        throw std::invalid_argument("RobustNRPC: t1 must be non-negative");
+
+    // master_key, if supplied, must be 32 bytes (the BLAKE2b key length used
+    // by derive_session_key). Empty means "auto-generate".
+    if (!master_key_.empty() && master_key_.size() != crypto_generichash_KEYBYTES)
+        throw std::invalid_argument(
+            "RobustNRPC: master_key, if supplied, must be 32 bytes");
 
     if (sodium_init() < 0)
         throw std::runtime_error("RobustNRPC: libsodium init failed");
@@ -553,7 +661,7 @@ RobustNRPC::RobustNRPC(int n, int t1_in, int k_recon_in,
 
     // Polar construction
     float R     = (float)polar_k / (float)polar_n;
-    float eb_n0 = std::pow(10.0f, 2.5f / 10.0f); // 2.5 dB
+    float eb_n0 = std::pow(10.0f, (float)eb_n0_db_ / 10.0f);
     float sigma = 1.0f / std::sqrt(2.0f * R * eb_n0);
 
     aff3ct::tools::Sigma<float>                   noise(sigma);
@@ -572,30 +680,24 @@ RobustNRPC::RobustNRPC(int n, int t1_in, int k_recon_in,
         }
     }
 
-    // Polar worker pool (one per share)
-    // Build workers under try/catch so that a partial construction (e.g.
-    // AFF3CT factory failure on worker N-1) doesn't leak the workers built
-    // for indices 0..N-2: the destructor won't run for an object whose
-    // constructor threw.
+    // Polar worker pool (one per share). unique_ptr provides RAII so a
+    // partial construction (e.g. AFF3CT factory failure on worker N-1)
+    // automatically frees prior workers via vector destruction.
     worker_pool.reserve(n_shares);
-    try {
-        for (int i = 0; i < n_shares; ++i) {
-            worker_pool.push_back(static_cast<void*>(
-                new PolarWorker(polar_n, polar_k, list_size, frozen_bits)));
-        }
-    } catch (...) {
-        for (void* w : worker_pool)
-            delete static_cast<PolarWorker*>(w);
-        worker_pool.clear();
-        throw;
+    for (int i = 0; i < n_shares; ++i) {
+        worker_pool.emplace_back(
+            new PolarWorker(polar_n, polar_k, list_size, frozen_bits));
     }
+
+    const unsigned hw       = std::thread::hardware_concurrency();
+    const size_t   n_pool   = std::min((size_t)n_shares,
+                                       hw > 0 ? (size_t)hw : (size_t)1);
+    pool_.reset(new NRPCThreadPool(n_pool));
 }
 
 RobustNRPC::~RobustNRPC()
 {
-    for (void* w : worker_pool)
-        delete static_cast<PolarWorker*>(w);
-    worker_pool.clear();
+    // worker_pool unique_ptrs destruct their PolarWorker objects automatically.
 
     // Zero the master key before its storage is freed. sodium_memzero is
     // guaranteed not to be optimised away (unlike a plain memset).
@@ -647,14 +749,11 @@ RobustNRPC::prg_mask(const std::vector<uint8_t>& data,
                     const std::vector<uint8_t>& key,
                     uint32_t                    share_idx)
 {
-    if (key.empty())
-        throw std::runtime_error("prg_mask: key is empty");
+    if (key.size() != NRPC_SESSION_KEY_BYTES)
+        throw std::runtime_error("prg_mask: key must be 32 bytes");
 
     unsigned char chacha_key[crypto_stream_chacha20_KEYBYTES] = {0};
-    std::memcpy(chacha_key,
-                key.data(),
-                std::min(key.size(),
-                         (size_t)crypto_stream_chacha20_KEYBYTES));
+    std::memcpy(chacha_key, key.data(), NRPC_SESSION_KEY_BYTES);
 
     unsigned char nonce[crypto_stream_chacha20_NONCEBYTES] = {0};
     nonce[0] = 2;                                       // header label
@@ -716,12 +815,20 @@ std::vector<uint8_t> RobustNRPC::recover_header(const std::vector<uint8_t>& prot
         }
     }
 
-    // Reject if the protected header is not within decoding distance of any
-    // Rep_3 codeword. Threshold is "more than half of triplets failed the
-    // majority test" — a 2^{-Theta(triplets)} false-accept rate for random
-    // forgeries that retains tolerance for genuine channel noise.
-    if (no_majority * 2 > total_trips)
+    // Reject if the protected header is too far from any Rep_3 codeword.
+    // Threshold: "more than 25% of triplets failed the majority test"
+    // (no_majority * 4 >= total_trips). Tighter than the original 50%
+    // bound — false-accept rate for random forgeries is still
+    // 2^{-Theta(triplets)} while staying well within realistic channel-
+    // noise tolerance.
+    if (no_majority * 4 >= total_trips)
         return {};
+
+    // Reject if any unused header bytes are non-zero (malicious tampering indicator)
+    for (size_t i = NRPC_HEADER_USED_BYTES; i < NRPC_HEADER_BYTES && i < header.size(); ++i) {
+        if (header[i] != 0)
+            return {};
+    }
 
     return header;
 }
@@ -735,7 +842,7 @@ std::vector<uint8_t> RobustNRPC::recover_header(const std::vector<uint8_t>& prot
 std::pair<std::vector<std::vector<uint8_t>>, std::vector<uint8_t>>
 RobustNRPC::encode(const std::vector<uint8_t>& secret)
 {
-    std::vector<uint8_t> nonce(16);
+    std::vector<uint8_t> nonce(NRPC_NONCE_BYTES);
     randombytes_buf(nonce.data(), nonce.size());
     auto shares = encode(secret, nonce);
     return {std::move(shares), std::move(nonce)};
@@ -748,6 +855,9 @@ RobustNRPC::encode(const std::vector<uint8_t>& secret,
                    const std::vector<uint8_t>& nonce)
 {
     const uint32_t secret_len = (uint32_t)secret.size();
+
+    if (nonce.size() != NRPC_NONCE_BYTES)
+        throw std::runtime_error("encode: nonce must be 16 bytes");
 
     // Per-payload session key K = KDF(master_key_, nonce). Paper §3.2.
     std::vector<uint8_t> key = derive_session_key(nonce);
@@ -766,8 +876,7 @@ RobustNRPC::encode(const std::vector<uint8_t>& secret,
     // randomness into the flat layout, leaving columns near the head of
     // the secret with zero random entries (Lemma 1 was not realised).
     // -------------------------------------------------------------------
-    const int internal_crc_bits = 32;
-    const int k_info_bits       = polar_k - internal_crc_bits;
+    const int k_info_bits = polar_k - NRPC_INTERNAL_CRC_BITS;
     if (k_info_bits <= 0)
         throw std::runtime_error("encode: invalid k_info_bits");
     const int bytes_per_block = k_info_bits / 8;
@@ -846,7 +955,7 @@ RobustNRPC::encode(const std::vector<uint8_t>& secret,
     const int      num_blocks     = chunk_size / bytes_per_block;
 
     for (int i = 0; i < n_shares; ++i) {
-        tasks.push_back(std::async(std::launch::async,
+        tasks.push_back(pool_->submit(
                                    [this,
                                     i,
                                     &mds_shares,
@@ -859,8 +968,7 @@ RobustNRPC::encode(const std::vector<uint8_t>& secret,
                                     num_blocks]() {
                                        uint16_t crc = compute_crc16(mds_shares[i]);
 
-                                       PolarWorker* worker =
-                                           static_cast<PolarWorker*>(worker_pool[i]);
+                                       PolarWorker* worker = worker_pool[i].get();
 
                                        std::vector<uint8_t> codeword(
                                            (size_t)num_blocks * (size_t)cw_bytes);
@@ -913,13 +1021,15 @@ std::vector<uint8_t>
 RobustNRPC::decode(const std::vector<std::vector<uint8_t>>& shares,
                    const std::vector<uint8_t>&              nonce)
 {
+    if (nonce.size() != NRPC_NONCE_BYTES)
+        throw std::runtime_error("decode: nonce must be 16 bytes");
     const std::vector<uint8_t> key = derive_session_key(nonce);
 
     if (shares.size() < (size_t)k_recon)
         throw std::runtime_error("decode: not enough shares");
 
-    const int header_raw_size = 16;
-    const int protected_size  = header_raw_size * 3;
+    constexpr int header_raw_size = (int)NRPC_HEADER_BYTES;
+    constexpr int protected_size  = (int)NRPC_HEADER_PROTECTED_BYTES;
 
     // Global-metadata recovery. With per-share keystream nonces we cannot
     // assume shares[0] is share-id 0; scan input shares in order, trying
@@ -954,10 +1064,9 @@ RobustNRPC::decode(const std::vector<std::vector<uint8_t>>& shares,
         throw std::runtime_error(
             "decode: no share passed the Rep_3 header gate");
 
-    const int internal_crc_bits = 32;
-    const int k_info_bits       = polar_k - internal_crc_bits;
-    const int bytes_per_block   = k_info_bits / 8;
-    const int cw_bytes          = polar_n / 8;
+    const int k_info_bits     = polar_k - NRPC_INTERNAL_CRC_BITS;
+    const int bytes_per_block = k_info_bits / 8;
+    const int cw_bytes        = polar_n / 8;
 
     if (bytes_per_block <= 0)
         throw std::runtime_error("decode: invalid bytes_per_block");
@@ -987,8 +1096,7 @@ RobustNRPC::decode(const std::vector<std::vector<uint8_t>>& shares,
     std::vector<std::future<void>> tasks;
 
     for (size_t i = 0; i < shares.size(); ++i) {
-        tasks.push_back(std::async(
-            std::launch::async,
+        tasks.push_back(pool_->submit(
             [this,
              i,
              &shares,
@@ -1042,8 +1150,7 @@ RobustNRPC::decode(const std::vector<std::vector<uint8_t>>& shares,
                     if (i >= worker_pool.size())
                         return;
 
-                    auto* worker =
-                        static_cast<PolarWorker*>(worker_pool[i]);
+                    auto* worker = worker_pool[i].get();
 
                     worker->decode_buffer(payload_ptr,
                                           (size_t)num_blocks,
@@ -1136,8 +1243,7 @@ RobustNRPC::decode(const std::vector<std::vector<uint8_t>>& shares,
     std::vector<std::future<void>>    mds_tasks;
 
     for (int i = 0; i < k_recon; ++i) {
-        mds_tasks.push_back(std::async(
-            std::launch::async,
+        mds_tasks.push_back(pool_->submit(
             [this,
              i,
              n,

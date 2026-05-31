@@ -6,6 +6,11 @@
 #include <memory>
 #include <utility>
 
+// Implementation-detail polar worker; defined in RobustNRPC.cpp.
+class PolarWorker;
+// Internal thread pool; defined in RobustNRPC.cpp.
+class NRPCThreadPool;
+
 class RobustNRPC {
 private:
     int n_shares;
@@ -20,12 +25,19 @@ private:
     //     K = BLAKE2b(nonce, key = master_key_)
     // and only those are passed to encode_buffer/xor_encrypt.
     std::vector<uint8_t> master_key_;
+    // Polar-code construction design SNR (Eb/N0 in dB).
+    double eb_n0_db_;
 
     std::vector<bool> frozen_bits;
     std::vector<std::vector<uint8_t>> G;
 
-    // Worker pool (Void* to hide implementation details from header)
-    std::vector<void*> worker_pool;
+    // RAII pool — one PolarWorker per share.
+    std::vector<std::unique_ptr<PolarWorker>> worker_pool;
+
+    // Internal thread pool used by encode/decode fan-out. Declared
+    // AFTER worker_pool so it is destroyed FIRST — pool threads can
+    // safely reference workers during their lifetime.
+    std::unique_ptr<NRPCThreadPool> pool_;
 
     struct GF256;
     // Function-local static (Meyers singleton): avoids the static
@@ -59,8 +71,18 @@ public:
     //               is generated at construction (test mode).
     RobustNRPC(int n, int t1, int k_recon, int polar_n, int polar_k,
                int list_size = 8,
-               const std::vector<uint8_t>& master_key = {});
+               const std::vector<uint8_t>& master_key = {},
+               double eb_n0_db = 2.5);
     ~RobustNRPC();
+
+    // Non-copyable: worker_pool and pool_ hold unique resources.
+    RobustNRPC(const RobustNRPC&)            = delete;
+    RobustNRPC& operator=(const RobustNRPC&) = delete;
+
+    // Movable: all members are move-friendly. After a move, the source's
+    // master_key_ is empty so its dtor skips the sodium_memzero.
+    RobustNRPC(RobustNRPC&&)            = default;
+    RobustNRPC& operator=(RobustNRPC&&) = default;
 
     // Returns (shares, nonce). The nonce is public and must be stored
     // alongside the shares — `decode` re-derives the session key from it.
