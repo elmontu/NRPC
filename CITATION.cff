@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the accompanying paper."
+title: "RobustNRPC: Robust Noise-aware Ramp Polar Codes"
+authors:
+  - family-names: Huang
+    given-names: Elmo X.
+    affiliation: "Nanyang Technological University"
+  - family-names: Wang
+    given-names: Huaxiong
+    affiliation: "Nanyang Technological University"
+    orcid: "https://orcid.org/0000-0002-7669-8922"
+  - family-names: Lam
+    given-names: Kwok-Yan
+    affiliation: "Nanyang Technological University"
+    orcid: "https://orcid.org/0000-0001-7479-7970"
+license: MIT
+repository-code: "https://github.com/REPLACE_WITH_GITHUB_OWNER/cpp_nrpc"
+preferred-citation:
+  type: conference-paper
+  title: "Information-Theoretic Privacy for Long-Term Share Storage on Noisy Media"
+  authors:
+    - family-names: Huang
+      given-names: Elmo X.
+    - family-names: Wang
+      given-names: Huaxiong
+    - family-names: Lam
+      given-names: Kwok-Yan
+  conference:
+    name: "Australasian Conference on Information Security and Privacy (ACISP)"
+  year: 2026
