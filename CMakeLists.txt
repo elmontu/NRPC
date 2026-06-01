@@ -66,12 +66,23 @@ find_package(Threads REQUIRED)
 # -------------------------------------------------------------------------
 # Library
 # -------------------------------------------------------------------------
-add_library(nrpc_lib STATIC RobustNRPC.cpp)
+add_library(nrpc_lib STATIC
+    src/RobustNRPC.cpp
+    src/internal/gf256.cpp
+    src/internal/keyed_concealer.cpp
+    src/internal/polar_worker.cpp
+    src/internal/thread_pool.cpp)
 
-# AFF3CT headers leak into nrpc_lib's compilation only; consumers don't
-# need them.
+# Public header lives at the repo root (consumers `#include "RobustNRPC.hpp"`).
+target_include_directories(nrpc_lib
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR})
+
+# Internal headers (src/internal/*.hpp) and AFF3CT headers leak into
+# nrpc_lib's compilation only; consumers don't need them.
 target_include_directories(nrpc_lib
     PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${AFF3CT_ROOT}/include
         ${AFF3CT_ROOT}/src
         ${AFF3CT_ROOT}/lib/streampu/include
@@ -133,3 +144,19 @@ target_include_directories(test_robustnrpc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_test(NAME robustnrpc_unit COMMAND test_robustnrpc)
 set_tests_properties(robustnrpc_unit PROPERTIES TIMEOUT 120)
+
+# Focused unit tests for the KeyedConcealer module (the cryptographic
+# bridge between any linear code and the network share). This test target
+# pokes into src/internal/, so it needs the internal include path.
+add_executable(test_keyed_concealer tests/test_keyed_concealer.cpp)
+target_link_libraries(test_keyed_concealer PRIVATE ${NRPC_LINK_LIBS})
+set_target_properties(test_keyed_concealer PROPERTIES
+    CXX_STANDARD 14
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF)
+target_include_directories(test_keyed_concealer PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+add_test(NAME keyed_concealer_unit COMMAND test_keyed_concealer)
+set_tests_properties(keyed_concealer_unit PROPERTIES TIMEOUT 60)

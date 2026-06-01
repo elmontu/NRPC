@@ -6,10 +6,12 @@
 #include <memory>
 #include <utility>
 
-// Implementation-detail polar worker; defined in RobustNRPC.cpp.
+// Implementation-detail classes defined in src/internal/.
+// Forward-declared so the public header doesn't need their definitions.
+namespace nrpc { namespace detail {
 class PolarWorker;
-// Internal thread pool; defined in RobustNRPC.cpp.
 class NRPCThreadPool;
+} } // namespace nrpc::detail
 
 class RobustNRPC {
 private:
@@ -32,17 +34,15 @@ private:
     std::vector<std::vector<uint8_t>> G;
 
     // RAII pool — one PolarWorker per share.
-    std::vector<std::unique_ptr<PolarWorker>> worker_pool;
+    std::vector<std::unique_ptr<nrpc::detail::PolarWorker>> worker_pool;
 
     // Internal thread pool used by encode/decode fan-out. Declared
     // AFTER worker_pool so it is destroyed FIRST — pool threads can
     // safely reference workers during their lifetime.
-    std::unique_ptr<NRPCThreadPool> pool_;
+    std::unique_ptr<nrpc::detail::NRPCThreadPool> pool_;
 
-    struct GF256;
-    // Function-local static (Meyers singleton): avoids the static
-    // destruction-order fiasco that a file-scope shared_ptr would have.
-    static const GF256& gf();
+    // GF(2^8) arithmetic + AVX2 MAC lives in src/internal/gf256.hpp; the
+    // public RobustNRPC class no longer needs to expose it.
 
     uint16_t compute_crc16(const std::vector<uint8_t>& data);
     std::vector<uint8_t> protect_header(const std::vector<uint8_t>& header);
